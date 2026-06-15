@@ -799,7 +799,9 @@ impl Session {
                     .recommended_plugins_mode_for_config(
                         &per_turn_config.plugins_config_input(),
                         auth.as_ref(),
-                    ) {
+                    )
+                    .await
+                {
                     RecommendedPluginsMode::Legacy => None,
                     RecommendedPluginsMode::Endpoint { plugins } => {
                         let installed_plugin_ids = plugin_outcome
@@ -823,12 +825,12 @@ impl Session {
                             .map(|plugin| {
                                 DiscoverableTool::from(DiscoverablePluginInfo {
                                     id: plugin.config_id,
-                                    remote_plugin_id: None,
+                                    remote_plugin_id: Some(plugin.remote_plugin_id),
                                     name: plugin.display_name,
                                     description: None,
                                     has_skills: false,
                                     mcp_server_names: Vec::new(),
-                                    app_connector_ids: Vec::new(),
+                                    app_connector_ids: plugin.app_connector_ids,
                                 })
                             })
                             .collect();

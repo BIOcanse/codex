@@ -78,6 +78,7 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use tokio::sync::OnceCell;
 use tokio::sync::Semaphore;
 use tracing::instrument;
 use tracing::warn;
@@ -362,6 +363,8 @@ pub struct PluginsManager {
     store: PluginStore,
     featured_plugin_ids_cache: RwLock<Option<CachedFeaturedPluginIds>>,
     recommended_plugins_cache: RwLock<HashMap<RecommendedPluginsCacheKey, RecommendedPluginsMode>>,
+    recommended_plugins_refreshes:
+        RwLock<HashMap<RecommendedPluginsCacheKey, Arc<OnceCell<RecommendedPluginsMode>>>>,
     configured_marketplace_upgrade_state: RwLock<ConfiguredMarketplaceUpgradeState>,
     non_curated_cache_refresh_state: RwLock<NonCuratedCacheRefreshState>,
     enabled_outcome_cache: RwLock<EnabledOutcomeCache>,
@@ -415,6 +418,7 @@ impl PluginsManager {
             store: PluginStore::new(codex_home),
             featured_plugin_ids_cache: RwLock::new(None),
             recommended_plugins_cache: RwLock::new(HashMap::new()),
+            recommended_plugins_refreshes: RwLock::new(HashMap::new()),
             configured_marketplace_upgrade_state: RwLock::new(
                 ConfiguredMarketplaceUpgradeState::default(),
             ),
@@ -922,58 +926,85 @@ impl PluginsManager {
         Ok(featured_plugin_ids)
     }
 
-    pub fn recommended_plugins_mode_for_config(
+    pub async fn recommended_plugins_mode_for_config(
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
     ) -> RecommendedPluginsMode {
-        if !config.plugins_enabled || !config.remote_plugin_enabled {
+        if !config.plugins_enabled
+            || !config.remote_plugin_enabled
+            || !auth.is_some_and(CodexAuth::uses_codex_backend)
+        {
             return RecommendedPluginsMode::Legacy;
         }
 
         let cache_key = recommended_plugins_cache_key(config, auth);
+        if let Some(cached) = self.cached_recommended_plugins_mode(&cache_key) {
+            return cached;
+        }
+
+        let refresh = {
+            let mut refreshes = match self.recommended_plugins_refreshes.write() {
+                Ok(refreshes) => refreshes,
+                Err(err) => err.into_inner(),
+            };
+            if let Some(cached) = self.cached_recommended_plugins_mode(&cache_key) {
+                return cached;
+            }
+            refreshes
+                .entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+
+        let mode = refresh
+            .get_or_init(|| async {
+                match crate::remote::fetch_recommended_plugins(
+                    &remote_plugin_service_config(config),
+                    auth,
+                )
+                .await
+                {
+                    Ok(mode) => {
+                        let mut cache = match self.recommended_plugins_cache.write() {
+                            Ok(cache) => cache,
+                            Err(err) => err.into_inner(),
+                        };
+                        cache.insert(cache_key.clone(), mode.clone());
+                        mode
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to load recommended plugins");
+                        RecommendedPluginsMode::Legacy
+                    }
+                }
+            })
+            .await
+            .clone();
+
+        let mut refreshes = match self.recommended_plugins_refreshes.write() {
+            Ok(refreshes) => refreshes,
+            Err(err) => err.into_inner(),
+        };
+        if refreshes
+            .get(&cache_key)
+            .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+        {
+            refreshes.remove(&cache_key);
+        }
+
+        mode
+    }
+
+    fn cached_recommended_plugins_mode(
+        &self,
+        cache_key: &RecommendedPluginsCacheKey,
+    ) -> Option<RecommendedPluginsMode> {
         let cache = match self.recommended_plugins_cache.read() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
         };
-        if let Some(cached) = cache.get(&cache_key) {
-            return cached.clone();
-        }
-        RecommendedPluginsMode::Legacy
-    }
-
-    pub async fn refresh_recommended_plugins_for_config(
-        &self,
-        config: &PluginsConfigInput,
-        auth: Option<&CodexAuth>,
-    ) -> Result<RecommendedPluginsMode, RemotePluginCatalogError> {
-        if !config.plugins_enabled || !config.remote_plugin_enabled {
-            return Ok(RecommendedPluginsMode::Legacy);
-        }
-
-        let cache_key = recommended_plugins_cache_key(config, auth);
-        let mode = match crate::remote::fetch_recommended_plugins(
-            &remote_plugin_service_config(config),
-            auth,
-        )
-        .await
-        {
-            Ok(mode) => mode,
-            Err(err) => {
-                let mut cache = match self.recommended_plugins_cache.write() {
-                    Ok(cache) => cache,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                cache.remove(&cache_key);
-                return Err(err);
-            }
-        };
-        let mut cache = match self.recommended_plugins_cache.write() {
-            Ok(cache) => cache,
-            Err(err) => err.into_inner(),
-        };
-        cache.insert(cache_key, mode.clone());
-        Ok(mode)
+        cache.get(cache_key).cloned()
     }
 
     pub async fn install_plugin(
@@ -1553,23 +1584,12 @@ impl PluginsManager {
             let manager = Arc::clone(self);
             tokio::spawn(async move {
                 let auth = auth_manager.auth().await;
-                match manager
-                    .refresh_recommended_plugins_for_config(
+                manager
+                    .recommended_plugins_mode_for_config(
                         &config_for_recommended_plugins,
                         auth.as_ref(),
                     )
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(
-                        RemotePluginCatalogError::AuthRequired
-                        | RemotePluginCatalogError::UnsupportedAuthMode,
-                    ) => {}
-                    Err(err) => warn!(
-                        error = %err,
-                        "failed to warm recommended plugins cache"
-                    ),
-                }
+                    .await;
             });
         }
     }

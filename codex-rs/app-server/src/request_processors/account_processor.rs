@@ -200,17 +200,9 @@ impl AccountRequestProcessor {
                     })),
                 );
                 tokio::spawn(async move {
-                    match plugins_manager
-                        .refresh_recommended_plugins_for_config(&plugins_input, auth.as_ref())
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(
-                            codex_core_plugins::remote::RemotePluginCatalogError::AuthRequired
-                            | codex_core_plugins::remote::RemotePluginCatalogError::UnsupportedAuthMode,
-                        ) => {}
-                        Err(err) => warn!(error = %err, "failed to refresh recommended plugins after account change"),
-                    }
+                    plugins_manager
+                        .recommended_plugins_mode_for_config(&plugins_input, auth.as_ref())
+                        .await;
                 });
             }
             Err(err) => {

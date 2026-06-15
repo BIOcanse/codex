@@ -6,12 +6,20 @@ use codex_config::types::ToolSuggestDisabledTool;
 use codex_config::types::ToolSuggestDiscoverable;
 use codex_config::types::ToolSuggestDiscoverableType;
 use codex_core::config::Config;
-use codex_core_plugins::RecommendedPluginsMode;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_models_manager::bundled_models_response;
+use codex_protocol::approvals::ElicitationAction;
+use codex_protocol::approvals::ElicitationRequest;
+use codex_protocol::config_types::CollaborationMode;
+use codex_protocol::config_types::ModeKind;
+use codex_protocol::config_types::Settings;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::user_input::UserInput;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
@@ -24,6 +32,9 @@ use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
+use core_test_support::test_codex::turn_permission_fields;
+use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_match;
 use serde_json::Value;
 use serde_json::json;
 use wiremock::Mock;
@@ -91,15 +102,6 @@ fn configure_apps_without_search_tool(config: &mut Config, apps_base_url: &str) 
     }];
     model.supports_search_tool = false;
     config.model_catalog = Some(model_catalog);
-}
-
-async fn refresh_recommendations(test: &TestCodex) -> Result<RecommendedPluginsMode> {
-    let auth = test.thread_manager.auth_manager().auth().await;
-    Ok(test
-        .thread_manager
-        .plugins_manager()
-        .refresh_recommended_plugins_for_config(&test.config.plugins_config_input(), auth.as_ref())
-        .await?)
 }
 
 async fn mount_recommendations(server: &wiremock::MockServer, response: ResponseTemplate) {
@@ -176,11 +178,6 @@ async fn explicit_false_preserves_legacy_workflow() -> Result<()> {
     )
     .await;
     let test = build_test(&server, &apps_server).await?;
-    assert_eq!(
-        refresh_recommendations(&test).await?,
-        RecommendedPluginsMode::Legacy
-    );
-
     test.submit_turn_with_approval_and_permission_profile(
         "list tools",
         AskForApproval::Never,
@@ -227,8 +224,6 @@ async fn failed_fetch_preserves_legacy_workflow() -> Result<()> {
     )
     .await;
     let test = build_test(&server, &apps_server).await?;
-    assert!(refresh_recommendations(&test).await.is_err());
-
     test.submit_turn("list tools").await?;
     let request = mock.single_request();
     assert!(
@@ -253,12 +248,14 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
             "enabled": true,
             "plugins": [
                 {
+                    "id": "plugin_google_calendar",
                     "name": "google-calendar",
                     "status": "ENABLED",
                     "installation_policy": "AVAILABLE",
                     "release": {"display_name": "Google Calendar"}
                 },
                 {
+                    "id": "plugin_github",
                     "name": "github",
                     "status": "ENABLED",
                     "installation_policy": "AVAILABLE",
@@ -295,10 +292,6 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
     )
     .await;
     let test = build_test(&server, &apps_server).await?;
-    assert!(matches!(
-        refresh_recommendations(&test).await?,
-        RecommendedPluginsMode::Endpoint { .. }
-    ));
 
     test.submit_turn("suggest a plugin").await?;
 
@@ -363,6 +356,127 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_recommendation_adds_install_identity_only_to_elicitation_metadata() -> Result<()>
+{
+    skip_if_no_network!(Ok(()));
+
+    const REMOTE_PLUGIN_ID: &str = "plugin_connector_github";
+    const APP_CONNECTOR_ID: &str = "connector_github";
+
+    let server = start_mock_server().await;
+    let apps_server = AppsTestServer::mount(&server).await?;
+    mount_recommendations(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "enabled": true,
+            "plugins": [{
+                "id": REMOTE_PLUGIN_ID,
+                "name": "github",
+                "status": "ENABLED",
+                "installation_policy": "AVAILABLE",
+                "release": {
+                    "display_name": "GitHub",
+                    "app_ids": [APP_CONNECTOR_ID]
+                }
+            }]
+        })),
+    )
+    .await;
+    let call_id = "install-github";
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    call_id,
+                    REQUEST_PLUGIN_INSTALL_TOOL_NAME,
+                    &serde_json::to_string(&json!({
+                        "tool_type": "plugin",
+                        "action_type": "install",
+                        "tool_id": "github@openai-curated-remote",
+                        "suggest_reason": "Use GitHub for this request"
+                    }))?,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+    let test = build_test(&server, &apps_server).await?;
+    let (sandbox_policy, permission_profile) =
+        turn_permission_fields(PermissionProfile::Disabled, test.config.cwd.as_path());
+
+    test.codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "use GitHub".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                collaboration_mode: Some(CollaborationMode {
+                    mode: ModeKind::Default,
+                    settings: Settings {
+                        model: test.session_configured.model.clone(),
+                        reasoning_effort: None,
+                        developer_instructions: None,
+                    },
+                }),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let elicitation = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::ElicitationRequest(request) => Some(request.clone()),
+        _ => None,
+    })
+    .await;
+    let ElicitationRequest::Form {
+        meta: Some(meta), ..
+    } = &elicitation.request
+    else {
+        panic!("expected form elicitation metadata");
+    };
+    assert_eq!(meta["remote_plugin_id"], REMOTE_PLUGIN_ID);
+    assert_eq!(meta["app_connector_ids"], json!([APP_CONNECTOR_ID]));
+
+    test.codex
+        .submit(Op::ResolveElicitation {
+            server_name: elicitation.server_name,
+            request_id: elicitation.id,
+            decision: ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        })
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let body = request.body_json().to_string();
+        assert!(!body.contains(REMOTE_PLUGIN_ID));
+        assert!(!body.contains(APP_CONNECTOR_ID));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_mode_with_no_eligible_candidates_exposes_no_suggestion_tools() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -373,6 +487,7 @@ async fn endpoint_mode_with_no_eligible_candidates_exposes_no_suggestion_tools()
         ResponseTemplate::new(200).set_body_json(json!({
             "enabled": true,
             "plugins": [{
+                "id": "plugin_google_calendar",
                 "name": "google-calendar",
                 "release": {"display_name": "Google Calendar"}
             }]
@@ -400,7 +515,6 @@ async fn endpoint_mode_with_no_eligible_candidates_exposes_no_suggestion_tools()
             }
         });
     let test = builder.build(&server).await?;
-    refresh_recommendations(&test).await?;
 
     test.submit_turn("list tools").await?;
 

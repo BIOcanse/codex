@@ -67,6 +67,7 @@ const OPENAI_CURATED_REMOTE_COLLECTION_KEY: &str = "vertical";
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
 const REMOTE_PLUGIN_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+const RECOMMENDED_PLUGINS_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_PLUGIN_LIST_PAGE_LIMIT: u32 = 200;
 const MAX_RECOMMENDED_PLUGINS: usize = 50;
 const MAX_RECOMMENDED_PLUGIN_NAME_LEN: usize = 128;
@@ -226,7 +227,9 @@ pub struct RemoteDiscoverablePlugin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecommendedPlugin {
     pub config_id: String,
+    pub remote_plugin_id: String,
     pub display_name: String,
+    pub app_connector_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +572,7 @@ struct RecommendedPluginsResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct RecommendedPluginItem {
+    id: String,
     name: String,
     #[serde(default)]
     status: Option<PluginAvailability>,
@@ -580,6 +584,8 @@ struct RecommendedPluginItem {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct RecommendedPluginRelease {
     display_name: String,
+    #[serde(default)]
+    app_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -767,7 +773,9 @@ pub async fn fetch_recommended_plugins(
     let base_url = config.chatgpt_base_url.trim_end_matches('/');
     let url = format!("{base_url}/ps/plugins/suggested");
     let client = build_reqwest_client();
-    let request = authenticated_request(client.get(&url), auth)?.query(&[("scope", "GLOBAL")]);
+    let request = authenticated_request(client.get(&url), auth)?
+        .timeout(RECOMMENDED_PLUGINS_TIMEOUT)
+        .query(&[("scope", "GLOBAL")]);
     let response: RecommendedPluginsResponse = send_and_decode(request, &url).await?;
     Ok(recommended_plugins_mode(response))
 }
@@ -779,7 +787,8 @@ fn recommended_plugins_mode(response: RecommendedPluginsResponse) -> Recommended
 
     let mut plugins = BTreeMap::new();
     for plugin in response.plugins {
-        if plugin.name.chars().count() > MAX_RECOMMENDED_PLUGIN_NAME_LEN
+        if !is_valid_remote_plugin_id(&plugin.id)
+            || plugin.name.chars().count() > MAX_RECOMMENDED_PLUGIN_NAME_LEN
             || plugin
                 .status
                 .is_some_and(|status| status != PluginAvailability::Available)
@@ -803,22 +812,35 @@ fn recommended_plugins_mode(response: RecommendedPluginsResponse) -> Recommended
                 continue;
             }
         };
-        let name = non_empty_string(Some(&plugin.release.display_name))
+        let RecommendedPluginRelease {
+            display_name,
+            app_ids,
+        } = plugin.release;
+        let display_name = non_empty_string(Some(&display_name))
             .unwrap_or_else(|| plugin.name.clone())
             .chars()
             .take(MAX_RECOMMENDED_PLUGIN_DISPLAY_NAME_LEN)
             .collect();
-        plugins.entry(plugin_id.as_key()).or_insert(name);
+        let mut seen_app_ids = HashSet::new();
+        let app_connector_ids = app_ids
+            .into_iter()
+            .filter(|app_id| !app_id.is_empty() && seen_app_ids.insert(app_id.clone()))
+            .collect();
+        let config_id = plugin_id.as_key();
+        plugins
+            .entry(config_id.clone())
+            .or_insert(RecommendedPlugin {
+                config_id,
+                remote_plugin_id: plugin.id,
+                display_name,
+                app_connector_ids,
+            });
     }
 
     RecommendedPluginsMode::Endpoint {
         plugins: plugins
-            .into_iter()
+            .into_values()
             .take(MAX_RECOMMENDED_PLUGINS)
-            .map(|(config_id, display_name)| RecommendedPlugin {
-                config_id,
-                display_name,
-            })
             .collect(),
     }
 }
