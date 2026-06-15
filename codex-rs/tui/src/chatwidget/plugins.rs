@@ -2434,18 +2434,18 @@ fn plugin_entry_preferred(
     candidate: &(&PluginMarketplaceEntry, &PluginSummary, String),
     existing: &(&PluginMarketplaceEntry, &PluginSummary, String),
 ) -> bool {
+    let candidate_shows_as_installed = plugin_shows_as_installed(candidate.1);
+    let existing_shows_as_installed = plugin_shows_as_installed(existing.1);
+    if candidate_shows_as_installed != existing_shows_as_installed {
+        return candidate_shows_as_installed;
+    }
+
     let candidate_is_local_share =
         candidate.1.share_context.is_some() && !matches!(candidate.1.source, PluginSource::Remote);
     let existing_is_local_share =
         existing.1.share_context.is_some() && !matches!(existing.1.source, PluginSource::Remote);
     if candidate_is_local_share != existing_is_local_share {
         return candidate_is_local_share;
-    }
-
-    let candidate_shows_as_installed = plugin_shows_as_installed(candidate.1);
-    let existing_shows_as_installed = plugin_shows_as_installed(existing.1);
-    if candidate_shows_as_installed != existing_shows_as_installed {
-        return candidate_shows_as_installed;
     }
 
     !matches!(candidate.1.source, PluginSource::Remote)
