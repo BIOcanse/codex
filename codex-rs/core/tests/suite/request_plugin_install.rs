@@ -307,6 +307,7 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
     let developer_message = requests[0].message_input_texts("developer").join("\n");
     assert!(developer_message.contains("<recommended_plugins>"));
     assert!(developer_message.contains("All entries have `tool_type: plugin`"));
+    assert!(developer_message.contains("the parenthesized ID as `tool_id`"));
     assert!(developer_message.contains("- GitHub (github@openai-curated-remote)"));
     assert!(
         developer_message.contains("- Google Calendar (google-calendar@openai-curated-remote)")
@@ -330,7 +331,12 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
         request_tool
             .get("description")
             .and_then(Value::as_str)
-            .is_some_and(|description| description.contains("developer recommendations"))
+            .is_some_and(|description| {
+                description.contains("developer `<recommended_plugins>` list")
+                    && description.contains("Briefly explain why in `suggest_reason`")
+                    && !description.contains("tool_type")
+                    && !description.contains("parenthesized")
+            })
     );
     assert_eq!(
         request_tool

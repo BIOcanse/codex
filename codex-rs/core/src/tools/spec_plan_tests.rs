@@ -890,7 +890,7 @@ async fn request_plugin_install_description_refers_to_recommended_plugins_hint()
     else {
         panic!("expected request_plugin_install function spec");
     };
-    assert!(request_description.contains("developer recommendations"));
+    assert!(request_description.contains("developer `<recommended_plugins>` list"));
     assert!(!request_description.contains("list_available_plugins_to_install"));
     assert!(!request_description.contains("github"));
     plan.assert_visible_lacks(&["list_available_plugins_to_install"]);
