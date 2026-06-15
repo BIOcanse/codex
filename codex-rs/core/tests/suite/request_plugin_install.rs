@@ -301,6 +301,9 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
     assert!(developer_message.contains("<recommended_plugins>"));
     assert!(developer_message.contains("All entries have `tool_type: plugin`"));
     assert!(developer_message.contains("the parenthesized ID as `tool_id`"));
+    assert!(developer_message.contains(
+        "For example, suggest the Google Drive plugin if the query could possibly be better answered with access to Google Drive."
+    ));
     assert!(developer_message.contains("- GitHub (github@openai-curated-remote)"));
     assert!(
         developer_message.contains("- Google Calendar (google-calendar@openai-curated-remote)")
@@ -329,6 +332,7 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
                     && description.contains("Briefly explain why in `suggest_reason`")
                     && !description.contains("tool_type")
                     && !description.contains("parenthesized")
+                    && !description.contains("parallel")
             })
     );
     assert_eq!(
