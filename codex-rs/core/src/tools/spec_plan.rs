@@ -19,6 +19,7 @@ use crate::tools::handlers::PlanHandler;
 use crate::tools::handlers::ReadMcpResourceHandler;
 use crate::tools::handlers::RequestPermissionsHandler;
 use crate::tools::handlers::RequestPluginInstallHandler;
+use crate::tools::handlers::RequestPluginInstallsHandler;
 use crate::tools::handlers::RequestUserInputHandler;
 use crate::tools::handlers::ShellCommandHandler;
 use crate::tools::handlers::ShellCommandHandlerOptions;
@@ -673,6 +674,13 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         planned_tools.add(ListAvailablePluginsToInstallHandler::new(
             collect_request_plugin_install_entries(discoverable_tools),
         ));
+        let request_plugin_installs_handler =
+            if turn_context.app_server_client_name.as_deref() == Some("codex-tui") {
+                RequestPluginInstallsHandler::single_entry(discoverable_tools.to_vec())
+            } else {
+                RequestPluginInstallsHandler::new(discoverable_tools.to_vec())
+            };
+        planned_tools.add(request_plugin_installs_handler);
         planned_tools.add(RequestPluginInstallHandler::new(
             discoverable_tools.to_vec(),
         ));

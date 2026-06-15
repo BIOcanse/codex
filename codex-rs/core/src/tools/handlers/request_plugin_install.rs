@@ -13,18 +13,18 @@ use codex_tools::DiscoverableToolType;
 use codex_tools::LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME;
 use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE;
 use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_KEY;
-use codex_tools::REQUEST_PLUGIN_INSTALL_TOOL_NAME;
-use codex_tools::RequestPluginInstallArgs;
+use codex_tools::REQUEST_PLUGIN_INSTALLS_TOOL_NAME;
 use codex_tools::RequestPluginInstallEntryResult;
 use codex_tools::RequestPluginInstallInstalledEntry;
 use codex_tools::RequestPluginInstallPickerCategory;
 use codex_tools::RequestPluginInstallPickerEntry;
 use codex_tools::RequestPluginInstallResolvedPickerEntry;
-use codex_tools::RequestPluginInstallResult;
+use codex_tools::RequestPluginInstallsArgs;
+use codex_tools::RequestPluginInstallsResult;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_tools::all_requested_connectors_picked_up;
-use codex_tools::build_request_plugin_install_elicitation_request;
+use codex_tools::build_request_plugin_installs_elicitation_request;
 use codex_tools::filter_request_plugin_install_discoverable_tools_for_client;
 use codex_tools::verified_connector_install_completed;
 use rmcp::model::RequestId;
@@ -41,27 +41,50 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::request_plugin_install_spec::create_request_plugin_install_tool;
+use crate::tools::handlers::request_plugin_install_spec::create_request_plugin_installs_tool;
+use crate::tools::handlers::request_plugin_install_spec::create_request_plugin_installs_tool_for_tui;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-pub struct RequestPluginInstallHandler {
+pub(super) const MAX_REQUEST_PLUGIN_INSTALLS_ENTRIES: usize = 16;
+
+pub struct RequestPluginInstallsHandler {
     discoverable_tools: Vec<DiscoverableTool>,
+    mode: RequestPluginInstallsMode,
 }
 
-impl RequestPluginInstallHandler {
+impl RequestPluginInstallsHandler {
     pub(crate) fn new(discoverable_tools: Vec<DiscoverableTool>) -> Self {
-        Self { discoverable_tools }
+        Self {
+            discoverable_tools,
+            mode: RequestPluginInstallsMode::MultipleEntries,
+        }
+    }
+
+    pub(crate) fn single_entry(discoverable_tools: Vec<DiscoverableTool>) -> Self {
+        Self {
+            discoverable_tools,
+            mode: RequestPluginInstallsMode::SingleEntry,
+        }
     }
 }
 
-impl ToolExecutor<ToolInvocation> for RequestPluginInstallHandler {
+#[derive(Clone, Copy)]
+enum RequestPluginInstallsMode {
+    SingleEntry,
+    MultipleEntries,
+}
+
+impl ToolExecutor<ToolInvocation> for RequestPluginInstallsHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(REQUEST_PLUGIN_INSTALL_TOOL_NAME)
+        ToolName::plain(REQUEST_PLUGIN_INSTALLS_TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_plugin_install_tool()
+        match self.mode {
+            RequestPluginInstallsMode::SingleEntry => create_request_plugin_installs_tool_for_tui(),
+            RequestPluginInstallsMode::MultipleEntries => create_request_plugin_installs_tool(),
+        }
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -73,7 +96,7 @@ impl ToolExecutor<ToolInvocation> for RequestPluginInstallHandler {
     }
 }
 
-impl RequestPluginInstallHandler {
+impl RequestPluginInstallsHandler {
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
@@ -90,12 +113,12 @@ impl RequestPluginInstallHandler {
             ToolPayload::Function { arguments } => arguments,
             _ => {
                 return Err(FunctionCallError::Fatal(format!(
-                    "{REQUEST_PLUGIN_INSTALL_TOOL_NAME} handler received unsupported payload"
+                    "{REQUEST_PLUGIN_INSTALLS_TOOL_NAME} handler received unsupported payload"
                 )));
             }
         };
 
-        let args: RequestPluginInstallArgs = parse_arguments(&arguments)?;
+        let args: RequestPluginInstallsArgs = parse_arguments(&arguments)?;
         if args.action_type != DiscoverableToolAction::Install {
             return Err(FunctionCallError::RespondToModel(
                 "plugin install requests currently support only action_type=\"install\""
@@ -116,7 +139,7 @@ impl RequestPluginInstallHandler {
         session: Arc<crate::session::session::Session>,
         turn: Arc<crate::session::turn_context::TurnContext>,
         call_id: String,
-        args: RequestPluginInstallArgs,
+        args: RequestPluginInstallsArgs,
         discoverable_tools: Vec<DiscoverableTool>,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let action_type = args.action_type;
@@ -127,8 +150,8 @@ impl RequestPluginInstallHandler {
         )?;
         let requested_entries = requested_picker_install_entries(&resolved_entries);
 
-        let request_id = RequestId::String(format!("request_plugin_install_{call_id}").into());
-        let params = build_request_plugin_install_elicitation_request(
+        let request_id = RequestId::String(format!("request_plugin_installs_{call_id}").into());
+        let params = build_request_plugin_installs_elicitation_request(
             CODEX_APPS_MCP_SERVER_NAME,
             session.thread_id.to_string(),
             turn.sub_id.clone(),
@@ -207,7 +230,7 @@ impl RequestPluginInstallHandler {
         }
 
         let completed = user_confirmed && request_plugin_install_picker_completed(&entries);
-        let content = serde_json::to_string(&RequestPluginInstallResult {
+        let content = serde_json::to_string(&RequestPluginInstallsResult {
             completed,
             user_confirmed,
             action_type,
@@ -215,7 +238,7 @@ impl RequestPluginInstallHandler {
         })
         .map_err(|err| {
             FunctionCallError::Fatal(format!(
-                "failed to serialize {REQUEST_PLUGIN_INSTALL_TOOL_NAME} response: {err}"
+                "failed to serialize {REQUEST_PLUGIN_INSTALLS_TOOL_NAME} response: {err}"
             ))
         })?;
 
@@ -226,7 +249,7 @@ impl RequestPluginInstallHandler {
     }
 }
 
-impl CoreToolRuntime for RequestPluginInstallHandler {}
+impl CoreToolRuntime for RequestPluginInstallsHandler {}
 
 #[derive(Clone)]
 struct RequestedPickerInstallEntry {
@@ -251,7 +274,7 @@ struct RequestPluginInstallPickerResponseContent {
 }
 
 fn validate_request_plugin_install_picker_args<'a>(
-    args: &'a RequestPluginInstallArgs,
+    args: &'a RequestPluginInstallsArgs,
     discoverable_tools: &'a [DiscoverableTool],
     app_server_client_name: Option<&str>,
 ) -> Result<Vec<RequestPluginInstallResolvedPickerEntry<'a>>, FunctionCallError> {
@@ -272,6 +295,9 @@ fn validate_request_plugin_install_picker_args<'a>(
 
     match (&args.entries, &args.categories) {
         (Some(entries), None) => {
+            if entries.len() > MAX_REQUEST_PLUGIN_INSTALLS_ENTRIES {
+                return Err(too_many_request_plugin_installs_entries_error());
+            }
             for entry in entries {
                 resolved_entries.push(validate_request_plugin_install_picker_entry(
                     /*category_index*/ None,
@@ -288,6 +314,15 @@ fn validate_request_plugin_install_picker_args<'a>(
             }
         }
         (None, Some(categories)) => {
+            if categories
+                .iter()
+                .try_fold(0usize, |count, category| {
+                    count.checked_add(category.entries.len())
+                })
+                .is_none_or(|count| count > MAX_REQUEST_PLUGIN_INSTALLS_ENTRIES)
+            {
+                return Err(too_many_request_plugin_installs_entries_error());
+            }
             validate_request_plugin_install_picker_categories(
                 categories,
                 discoverable_tools,
@@ -305,6 +340,12 @@ fn validate_request_plugin_install_picker_args<'a>(
     }
 
     Ok(resolved_entries)
+}
+
+fn too_many_request_plugin_installs_entries_error() -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!(
+        "picker install requests support at most {MAX_REQUEST_PLUGIN_INSTALLS_ENTRIES} entries"
+    ))
 }
 
 fn validate_request_plugin_install_picker_categories<'a>(
@@ -407,7 +448,7 @@ fn request_plugin_install_picker_response_entries(
     match serde_json::from_value::<RequestPluginInstallPickerResponseContent>(content.clone()) {
         Ok(content) => content.installed_entries,
         Err(err) => {
-            warn!("failed to parse request_plugin_install picker response content: {err:#}");
+            warn!("failed to parse request_plugin_installs picker response content: {err:#}");
             Vec::new()
         }
     }
@@ -439,7 +480,7 @@ async fn maybe_persist_disabled_install_requests(
     session.reload_user_config_layer().await;
 }
 
-fn request_plugin_install_response_requests_persistent_disable(
+pub(super) fn request_plugin_install_response_requests_persistent_disable(
     response: &ElicitationResponse,
 ) -> bool {
     if response.action != ElicitationAction::Decline {
@@ -455,7 +496,7 @@ fn request_plugin_install_response_requests_persistent_disable(
         == Some(REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE)
 }
 
-async fn persist_disabled_install_request(
+pub(super) async fn persist_disabled_install_request(
     codex_home: &codex_utils_absolute_path::AbsolutePathBuf,
     tool: &DiscoverableTool,
 ) -> anyhow::Result<()> {
@@ -507,7 +548,7 @@ async fn verify_request_plugin_install_picker_completed(
             turn,
             auth,
             &expected_connector_ids,
-            REQUEST_PLUGIN_INSTALL_TOOL_NAME,
+            REQUEST_PLUGIN_INSTALLS_TOOL_NAME,
         )
         .await
     };
@@ -556,30 +597,33 @@ fn response_reports_picker_entry_completed(
     response_installed_entries: &[RequestPluginInstallInstalledEntry],
     requested_entry: &RequestedPickerInstallEntry,
 ) -> bool {
-    response_installed_entries.iter().any(|installed_entry| {
-        installed_entry.tool_id == requested_entry.tool.id()
-            && installed_entry.tool_type == requested_entry.tool.tool_type()
-    })
+    match &requested_entry.tool {
+        DiscoverableTool::Connector(_) => false,
+        DiscoverableTool::Plugin(_) => response_installed_entries.iter().any(|installed_entry| {
+            installed_entry.tool_id == requested_entry.tool.id()
+                && installed_entry.tool_type == requested_entry.tool.tool_type()
+        }),
+    }
 }
 
 fn request_plugin_install_picker_completed(entries: &[RequestPluginInstallEntryResult]) -> bool {
     entries.iter().any(|entry| entry.completed)
 }
 
-fn tool_type_str(tool_type: DiscoverableToolType) -> &'static str {
+pub(super) fn tool_type_str(tool_type: DiscoverableToolType) -> &'static str {
     match tool_type {
         DiscoverableToolType::Connector => "connector",
         DiscoverableToolType::Plugin => "plugin",
     }
 }
 
-fn is_remote_plugin_install_suggestion(plugin_id: &str) -> bool {
+pub(super) fn is_remote_plugin_install_suggestion(plugin_id: &str) -> bool {
     plugin_id
         .rsplit_once('@')
         .is_some_and(|(_, marketplace_name)| marketplace_name == REMOTE_GLOBAL_MARKETPLACE_NAME)
 }
 
-async fn refresh_missing_requested_connectors(
+pub(super) async fn refresh_missing_requested_connectors(
     session: &crate::session::session::Session,
     turn: &crate::session::turn_context::TurnContext,
     auth: Option<&codex_login::CodexAuth>,
@@ -622,7 +666,7 @@ async fn refresh_missing_requested_connectors(
     }
 }
 
-fn verified_plugin_install_completed(
+pub(super) fn verified_plugin_install_completed(
     tool_id: &str,
     config: &crate::config::Config,
     plugins_manager: &codex_core_plugins::PluginsManager,

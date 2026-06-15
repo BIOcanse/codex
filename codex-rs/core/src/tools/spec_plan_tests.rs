@@ -34,6 +34,7 @@ use crate::session::tests::make_session_and_context;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
+use crate::tools::handlers::request_plugin_install_spec::create_request_plugin_installs_tool_for_tui;
 use crate::tools::router::ToolRouter;
 use crate::tools::router::ToolRouterParams;
 
@@ -858,6 +859,7 @@ async fn request_plugin_install_requires_all_discovery_features_and_discoverable
         plan.assert_visible_lacks(&[
             "list_available_plugins_to_install",
             "request_plugin_install",
+            "request_plugin_installs",
         ]);
     }
 
@@ -871,6 +873,7 @@ async fn request_plugin_install_requires_all_discovery_features_and_discoverable
     no_candidates.assert_visible_lacks(&[
         "list_available_plugins_to_install",
         "request_plugin_install",
+        "request_plugin_installs",
     ]);
 
     let enabled = probe_with(
@@ -889,6 +892,7 @@ async fn request_plugin_install_requires_all_discovery_features_and_discoverable
     enabled.assert_visible_contains(&[
         "list_available_plugins_to_install",
         "request_plugin_install",
+        "request_plugin_installs",
     ]);
 }
 
@@ -912,8 +916,32 @@ async fn install_suggestion_tools_stay_visible_without_tool_search() {
     plan.assert_visible_contains(&[
         "list_available_plugins_to_install",
         "request_plugin_install",
+        "request_plugin_installs",
     ]);
     plan.assert_visible_lacks(&["tool_search"]);
+}
+
+#[tokio::test]
+async fn request_plugin_installs_uses_single_entry_schema_for_tui() {
+    let plan = probe_with(
+        |turn| {
+            turn.app_server_client_name = Some("codex-tui".to_string());
+            set_features(
+                turn,
+                &[Feature::ToolSuggest, Feature::Apps, Feature::Plugins],
+            );
+        },
+        ToolPlanInputs {
+            discoverable_tools: Some(vec![discoverable_plugin("github", "GitHub")]),
+            ..ToolPlanInputs::default()
+        },
+    )
+    .await;
+
+    assert_eq!(
+        plan.visible_spec("request_plugin_installs"),
+        &create_request_plugin_installs_tool_for_tui(),
+    );
 }
 
 #[tokio::test]
@@ -940,15 +968,15 @@ async fn request_plugin_install_description_defers_inventory_to_list_tool() {
         panic!("expected list_available_plugins_to_install function spec");
     };
     assert!(list_description.contains(
-        "Returns known plugins and connectors that can be passed to `request_plugin_install`."
+        "Returns known plugins and connectors that can be passed to `request_plugin_installs`."
     ));
 
     let ToolSpec::Function(ResponsesApiTool {
         description: request_description,
         ..
-    }) = plan.visible_spec("request_plugin_install")
+    }) = plan.visible_spec("request_plugin_installs")
     else {
-        panic!("expected request_plugin_install function spec");
+        panic!("expected request_plugin_installs function spec");
     };
     assert!(request_description.contains(
         "Use this tool only after `list_available_plugins_to_install` returns one or more plugins or connectors that exactly match the user's explicit request."
