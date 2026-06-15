@@ -275,9 +275,7 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
                     call_id,
                     REQUEST_PLUGIN_INSTALL_TOOL_NAME,
                     &serde_json::to_string(&json!({
-                        "tool_type": "plugin",
-                        "action_type": "install",
-                        "tool_id": "invented@openai-curated-remote",
+                        "plugin_id": "invented@openai-curated-remote",
                         "suggest_reason": "Try this"
                     }))?,
                 ),
@@ -299,8 +297,9 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
     assert_eq!(requests.len(), 2);
     let developer_message = requests[0].message_input_texts("developer").join("\n");
     assert!(developer_message.contains("<recommended_plugins>"));
-    assert!(developer_message.contains("All entries have `tool_type: plugin`"));
-    assert!(developer_message.contains("the parenthesized ID as `tool_id`"));
+    assert!(developer_message.contains("Pass the parenthesized ID as `plugin_id`"));
+    assert!(!developer_message.contains("tool_type"));
+    assert!(!developer_message.contains("tool_id"));
     assert!(developer_message.contains(
         "For example, suggest the Google Drive plugin if the query could possibly be better answered with access to Google Drive."
     ));
@@ -342,9 +341,7 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
             .map(Vec::as_slice),
         Some(
             &[
-                Value::String("tool_type".to_string()),
-                Value::String("action_type".to_string()),
-                Value::String("tool_id".to_string()),
+                Value::String("plugin_id".to_string()),
                 Value::String("suggest_reason".to_string()),
             ][..]
         )
@@ -354,7 +351,9 @@ async fn endpoint_mode_injects_candidates_hides_list_and_rejects_invented_ids() 
         output
             .get("output")
             .and_then(Value::as_str)
-            .is_some_and(|output| output.contains("developer recommendations"))
+            .is_some_and(|output| {
+                output.contains("plugin_id must match one of the developer recommendations")
+            })
     );
     Ok(())
 }
@@ -396,9 +395,7 @@ async fn endpoint_recommendation_adds_install_identity_only_to_elicitation_metad
                     call_id,
                     REQUEST_PLUGIN_INSTALL_TOOL_NAME,
                     &serde_json::to_string(&json!({
-                        "tool_type": "plugin",
-                        "action_type": "install",
-                        "tool_id": "github@openai-curated-remote",
+                        "plugin_id": "github@openai-curated-remote",
                         "suggest_reason": "Use GitHub for this request"
                     }))?,
                 ),
