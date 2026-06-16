@@ -14,6 +14,7 @@ use crate::test_support::write_curated_plugin;
 use crate::test_support::write_curated_plugin_sha_with;
 use crate::test_support::write_file;
 use crate::test_support::write_openai_curated_marketplace;
+use codex_app_server_protocol::AuthMode;
 use codex_config::CONFIG_TOML_FILE;
 use codex_login::CodexAuth;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -192,6 +193,114 @@ source = "/tmp/{marketplace_name}"
 
     assert_eq!(discoverable_plugins.len(), 1);
     assert_eq!(discoverable_plugins[0].id, plugin_id);
+}
+
+#[tokio::test]
+async fn configured_git_revision_controls_capability_reuse() {
+    let codex_home = tempdir().expect("tempdir should succeed");
+    let plugin_name = "sample";
+    let marketplace_name = OPENAI_BUNDLED_MARKETPLACE_NAME;
+    let plugin_id = format!("{plugin_name}@{marketplace_name}");
+    let marketplace_root = codex_home
+        .path()
+        .join(format!(".tmp/marketplaces/{marketplace_name}"));
+    write_file(
+        &marketplace_root.join(".agents/plugins/marketplace.json"),
+        &format!(
+            r#"{{"name":"{marketplace_name}","plugins":[{{"name":"{plugin_name}","source":{{"source":"local","path":"./plugins/{plugin_name}"}}}}]}}"#
+        ),
+    );
+    write_curated_plugin(&marketplace_root, plugin_name);
+    write_plugin_app(
+        &marketplace_root,
+        plugin_name,
+        plugin_name,
+        "connector_first",
+    );
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        &format!(
+            r#"[features]
+plugins = true
+
+[marketplaces.{marketplace_name}]
+source_type = "git"
+source = "/tmp/{marketplace_name}"
+"#
+        ),
+    );
+    let write_revision = |revision: &str| {
+        write_file(
+            &marketplace_root.join(".codex-marketplace-install.json"),
+            &format!(
+                r#"{{"source_type":"git","source":"/tmp/{marketplace_name}","ref_name":null,"sparse_paths":[],"revision":"{revision}"}}"#
+            ),
+        );
+    };
+
+    write_revision("one");
+    let plugins = load_plugins_config(codex_home.path(), codex_home.path()).await;
+    let plugins_manager = PluginsManager::new(codex_home.path().to_path_buf());
+    let first = list_discoverable_plugins(
+        &plugins_manager,
+        discovery_input(plugins.clone(), &[plugin_id.as_str()], &[], &[]),
+        /*auth*/ None,
+    )
+    .await;
+
+    write_plugin_app(
+        &marketplace_root,
+        plugin_name,
+        plugin_name,
+        "connector_second",
+    );
+    let matching_revision = list_discoverable_plugins(
+        &plugins_manager,
+        discovery_input(plugins.clone(), &[plugin_id.as_str()], &[], &[]),
+        /*auth*/ None,
+    )
+    .await;
+    assert_eq!(matching_revision, first);
+
+    write_revision("two");
+    let mut expected_changed_revision = first;
+    expected_changed_revision[0].app_connector_ids = vec!["connector_second".to_string()];
+    let changed_revision = list_discoverable_plugins(
+        &plugins_manager,
+        discovery_input(plugins.clone(), &[plugin_id.as_str()], &[], &[]),
+        /*auth*/ None,
+    )
+    .await;
+    assert_eq!(changed_revision, expected_changed_revision);
+
+    write_plugin_app(
+        &marketplace_root,
+        plugin_name,
+        "sample-docs",
+        "connector_third",
+    );
+    write_revision("three");
+    assert!(plugins_manager.set_auth_mode(Some(AuthMode::Chatgpt)));
+    let chatgpt_projection = list_discoverable_plugins(
+        &plugins_manager,
+        discovery_input(plugins.clone(), &[plugin_id.as_str()], &[], &[]),
+        /*auth*/ None,
+    )
+    .await;
+    let mut expected_chatgpt_projection = changed_revision.clone();
+    expected_chatgpt_projection[0].app_connector_ids = vec!["connector_third".to_string()];
+    expected_chatgpt_projection[0].mcp_server_names.clear();
+    assert_eq!(chatgpt_projection, expected_chatgpt_projection);
+
+    assert!(plugins_manager.set_auth_mode(Some(AuthMode::ApiKey)));
+    let api_key_projection = list_discoverable_plugins(
+        &plugins_manager,
+        discovery_input(plugins, &[plugin_id.as_str()], &[], &[]),
+        /*auth*/ None,
+    )
+    .await;
+    expected_chatgpt_projection[0].mcp_server_names = vec!["sample-docs".to_string()];
+    assert_eq!(api_key_projection, expected_chatgpt_projection);
 }
 
 #[tokio::test]
@@ -412,12 +521,12 @@ async fn does_not_reload_marketplace_per_plugin() {
     let logs = String::from_utf8(buffer.lock().expect("buffer lock").clone())
         .expect("utf8 logs")
         .replace('\\', "/");
-    assert_eq!(logs.matches("ignoring interface.defaultPrompt").count(), 8);
-    assert_eq!(logs.matches("gmail/.codex-plugin/plugin.json").count(), 4);
+    assert_eq!(logs.matches("ignoring interface.defaultPrompt").count(), 4);
+    assert_eq!(logs.matches("gmail/.codex-plugin/plugin.json").count(), 2);
     assert_eq!(
         logs.matches("openai-developers/.codex-plugin/plugin.json")
             .count(),
-        4
+        2
     );
 }
 

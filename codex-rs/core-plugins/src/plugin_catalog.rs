@@ -4,32 +4,144 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use codex_plugin::PluginCapabilitySummary;
+use codex_plugin::PluginId;
+use codex_plugin::prompt_safe_plugin_description;
+use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use thiserror::Error;
+use tokio::sync::OnceCell;
 
+use crate::loader::PluginCapabilityFacts;
+use crate::loader::PluginCapabilitySkillMode;
+use crate::loader::load_plugin_capability_facts;
+use crate::manager::remote_plugin_install_required_description;
 use crate::marketplace::MarketplaceError;
 use crate::marketplace::MarketplaceListOutcome;
+use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::list_marketplaces_with_home;
 use crate::plugin_catalog_revision::PluginCatalogRevision;
 
 const MAX_REUSED_PLUGIN_CATALOG_ENTRIES: usize = 1024;
 const MAX_REUSED_PLUGIN_CATALOG_SOURCES: usize = 64;
 
-/// A marketplace membership view assembled from ordered plugin catalog sources.
+/// Source-derived plugin facts that are safe to share across runtime projections.
+struct PluginCatalogEntry {
+    plugin_id: PluginId,
+    source: MarketplacePluginSource,
+    restriction_product: Option<Product>,
+    revision: Option<Arc<PluginCatalogRevision>>,
+    capability_facts: OnceCell<PluginCapabilityFacts>,
+}
+
+impl PluginCatalogEntry {
+    async fn capability_facts(
+        &self,
+    ) -> Result<PluginCapabilityFacts, PluginCatalogCapabilityError> {
+        self.capability_facts
+            .get_or_try_init(|| self.load_capability_facts())
+            .await
+            .cloned()
+    }
+
+    async fn load_capability_facts(
+        &self,
+    ) -> Result<PluginCapabilityFacts, PluginCatalogCapabilityError> {
+        self.ensure_revision_is_current()?;
+        let MarketplacePluginSource::Local { path: plugin_root } = &self.source else {
+            return Ok(PluginCapabilityFacts {
+                summary: PluginCapabilitySummary {
+                    config_name: self.plugin_id.as_key(),
+                    display_name: self.plugin_id.plugin_name.clone(),
+                    description: prompt_safe_plugin_description(Some(
+                        &remote_plugin_install_required_description(&self.source),
+                    )),
+                    ..PluginCapabilitySummary::default()
+                },
+                app_declaration_names: HashSet::new(),
+                had_errors: false,
+            });
+        };
+        if !plugin_root.as_path().is_dir() {
+            return Err(PluginCatalogCapabilityError::InvalidPlugin(
+                "path does not exist or is not a directory".to_string(),
+            ));
+        }
+        let facts = load_plugin_capability_facts(
+            &self.plugin_id,
+            plugin_root,
+            PluginCapabilitySkillMode::ValidForProduct(self.restriction_product),
+        )
+        .await
+        .ok_or_else(|| {
+            PluginCatalogCapabilityError::InvalidPlugin(
+                "missing or invalid plugin.json".to_string(),
+            )
+        })?;
+        self.ensure_revision_is_current()?;
+        if facts.had_errors {
+            return Err(PluginCatalogCapabilityError::InvalidPlugin(
+                "failed to load one or more plugin capability files".to_string(),
+            ));
+        }
+        Ok(facts)
+    }
+
+    fn ensure_revision_is_current(&self) -> Result<(), PluginCatalogCapabilityError> {
+        if self
+            .revision
+            .as_deref()
+            .is_some_and(|revision| !revision.is_current())
+        {
+            return Err(PluginCatalogCapabilityError::SourceChanged);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum PluginCatalogCapabilityError {
+    #[error("plugin catalog source changed while capability metadata was loading")]
+    SourceChanged,
+    #[error("{0}")]
+    InvalidPlugin(String),
+}
+
+/// A membership and capability view assembled from ordered plugin catalog sources.
+///
+/// Entries from revisioned fragments retain their lazy capability materialization across
+/// snapshots. Entries from always-rebuilt fragments are reconstructed for every snapshot.
 #[derive(Default)]
 pub(crate) struct PluginCatalogSnapshot {
     outcome: MarketplaceListOutcome,
+    entries_by_plugin_id: HashMap<String, Arc<PluginCatalogEntry>>,
 }
 
 impl PluginCatalogSnapshot {
     pub(crate) fn marketplace_outcome(&self) -> MarketplaceListOutcome {
         self.outcome.clone()
     }
+
+    pub(crate) async fn capability_facts(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<PluginCapabilityFacts>, PluginCatalogCapabilityError> {
+        let Some(entry) = self.entries_by_plugin_id.get(plugin_id) else {
+            return Ok(None);
+        };
+        entry.capability_facts().await.map(Some)
+    }
 }
 
 /// Declares whether a source can safely reuse a previously loaded fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PluginCatalogLoadMode {
+    /// The source has no revision contract and must be reconstructed for each snapshot.
     AlwaysRebuild,
+    /// Equal revisions allow the source's complete materialized fragment to be reused.
+    ///
+    /// Callers must only use this mode when the revision covers the marketplace manifest and all
+    /// local plugin artifacts reachable from it.
     ReuseIfRevisionMatches(PluginCatalogRevision),
 }
 
@@ -67,9 +179,9 @@ impl PluginCatalogSource {
     }
 }
 
-/// Builds snapshots while reusing only sources with a proven revision contract.
-#[derive(Default)]
+/// Builds plugin catalog snapshots and reuses only sources with a proven revision contract.
 pub(crate) struct PluginCatalog {
+    restriction_product: Option<Product>,
     state: Mutex<PluginCatalogState>,
 }
 
@@ -85,14 +197,23 @@ struct CachedPluginCatalogFragment {
 
 struct PluginCatalogFragment {
     outcome: MarketplaceListOutcome,
+    entries_by_plugin_id: HashMap<String, Arc<PluginCatalogEntry>>,
 }
 
 impl PluginCatalog {
+    pub(crate) fn new(restriction_product: Option<Product>) -> Self {
+        Self {
+            restriction_product,
+            state: Mutex::new(PluginCatalogState::default()),
+        }
+    }
+
     pub(crate) fn snapshot(
         &self,
         sources: &[PluginCatalogSource],
     ) -> Result<PluginCatalogSnapshot, MarketplaceError> {
         let mut outcome = MarketplaceListOutcome::default();
+        let mut entries_by_plugin_id = HashMap::new();
         let mut seen_marketplace_paths = HashSet::new();
         let mut seen_error_paths = HashSet::new();
         for source in sources {
@@ -100,6 +221,14 @@ impl PluginCatalog {
             for marketplace in &fragment.outcome.marketplaces {
                 if seen_marketplace_paths.insert(marketplace.path.clone()) {
                     outcome.marketplaces.push(marketplace.clone());
+                    for plugin in &marketplace.plugins {
+                        let plugin_id = format!("{}@{}", plugin.name, marketplace.name);
+                        if let Some(entry) = fragment.entries_by_plugin_id.get(&plugin_id) {
+                            entries_by_plugin_id
+                                .entry(plugin_id)
+                                .or_insert_with(|| Arc::clone(entry));
+                        }
+                    }
                 }
             }
             for error in &fragment.outcome.errors {
@@ -108,7 +237,10 @@ impl PluginCatalog {
                 }
             }
         }
-        Ok(PluginCatalogSnapshot { outcome })
+        Ok(PluginCatalogSnapshot {
+            outcome,
+            entries_by_plugin_id,
+        })
     }
 
     fn fragment_for(
@@ -124,6 +256,8 @@ impl PluginCatalog {
             return self.load_fragment(source).map(Arc::new);
         };
 
+        // Loading while holding the mutex makes a revision miss single-flight. Fragment loads are
+        // synchronous and only revisioned sources enter this critical section.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = state.reused_fragments.get(&source.location)
             && cached.revision == *revision
@@ -167,6 +301,12 @@ impl PluginCatalog {
         &self,
         source: &PluginCatalogSource,
     ) -> Result<PluginCatalogFragment, MarketplaceError> {
+        let revision = match &source.load_mode {
+            PluginCatalogLoadMode::AlwaysRebuild => None,
+            PluginCatalogLoadMode::ReuseIfRevisionMatches(revision) => {
+                Some(Arc::new(revision.clone()))
+            }
+        };
         let outcome = match &source.location {
             PluginCatalogSourceLocation::Home(home) => {
                 list_marketplaces_with_home(&[], Some(home.as_path()))?
@@ -175,7 +315,30 @@ impl PluginCatalog {
                 list_marketplaces_with_home(std::slice::from_ref(root), /*home_dir*/ None)?
             }
         };
-        Ok(PluginCatalogFragment { outcome })
+        let mut entries_by_plugin_id = HashMap::new();
+        for marketplace in &outcome.marketplaces {
+            for plugin in &marketplace.plugins {
+                let Ok(plugin_id) = PluginId::new(plugin.name.clone(), marketplace.name.clone())
+                else {
+                    continue;
+                };
+                entries_by_plugin_id
+                    .entry(plugin_id.as_key())
+                    .or_insert_with(|| {
+                        Arc::new(PluginCatalogEntry {
+                            plugin_id,
+                            source: plugin.source.clone(),
+                            restriction_product: self.restriction_product,
+                            revision: revision.clone(),
+                            capability_facts: OnceCell::new(),
+                        })
+                    });
+            }
+        }
+        Ok(PluginCatalogFragment {
+            outcome,
+            entries_by_plugin_id,
+        })
     }
 }
 
